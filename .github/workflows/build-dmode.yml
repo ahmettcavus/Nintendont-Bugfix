@@ -68,8 +68,8 @@ jobs:
             curl -fL --retry 3 -o "$out" "$url"
             echo "Downloaded $url"
           }
-          fetch "$base/devkitARM/r53%20%282019-06%29/" 'devkitARM-r53-[0-9]+-linux\.pkg\.tar\.xz' arm.pkg.tar.xz
-          fetch "$base/devkitPPC/r35/" 'devkitPPC-r35-[0-9]+-linux\.pkg\.tar\.xz' ppc.pkg.tar.xz
+          fetch "$base/devkitARM/r53%20%282019-06%29/" 'devkitARM-r53-[0-9]+-(linux|any)\.pkg\.tar\.xz' arm.pkg.tar.xz
+          fetch "$base/devkitPPC/r35/" 'devkitPPC-r35-[0-9]+-(linux|any)\.pkg\.tar\.xz' ppc.pkg.tar.xz
           fetch "$base/libogc/libogc_1.8.23%20%282019-10-02%29/" 'libogc-1\.8\.23-[0-9]+-any\.pkg\.tar\.xz' libogc.pkg.tar.xz
           ls -lh *.pkg.tar.xz
 
@@ -82,6 +82,12 @@ jobs:
           tar -xJf ppc.pkg.tar.xz -C /
           tar -xJf libogc.pkg.tar.xz -C /
           cp -v /tmp/nintendont-rules/* "$DEVKITPPC/"
+          for t in "$DEVKITARM/bin/arm-none-eabi-gcc" "$DEVKITPPC/bin/powerpc-eabi-gcc"; do
+            if [ ! -e "$t" ] && [ -e "$t.exe" ]; then
+              echo "::error::$(basename "$t") in the uploaded package is a Windows program; GitHub needs the Linux build"
+              exit 1
+            fi
+          done
           "$DEVKITARM/bin/arm-none-eabi-gcc" --version
           "$DEVKITPPC/bin/powerpc-eabi-gcc" --version
 
