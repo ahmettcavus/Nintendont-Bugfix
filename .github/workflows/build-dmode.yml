@@ -44,12 +44,20 @@ jobs:
           set -eu
           mkdir -p /tmp/nintendont-tools
           cd /tmp/nintendont-tools
-          curl -fL --retry 3 -o arm.pkg.tar.xz \
-            'https://wii.leseratte10.de/devkitPro/devkitARM/r53%20%282019-06%29/devkitARM-r53-1-linux.pkg.tar.xz'
-          curl -fL --retry 3 -o ppc.pkg.tar.xz \
-            'https://wii.leseratte10.de/devkitPro/devkitPPC/r35/devkitPPC-r35-1-linux.pkg.tar.xz'
-          curl -fL --retry 3 -o libogc.pkg.tar.xz \
-            'https://wii.leseratte10.de/devkitPro/libogc/libogc_1.8.23%20%282019-10-02%29/libogc-1.8.23-1-any.pkg.tar.xz'
+          # Read each archive folder's listing and download the newest matching package,
+          # so a renamed revision (e.g. r35-1 vs r35-2) doesn't break the build.
+          base='https://wii.leseratte10.de/devkitPro'
+          fetch() {
+            dir="$1"; pattern="$2"; out="$3"
+            echo "Listing $dir"
+            name=$(curl -fsSL "$dir" | grep -oE "$pattern" | sort -uV | tail -1 || true)
+            if [ -z "$name" ]; then echo "::error::No file matching $pattern in $dir"; exit 1; fi
+            echo "Downloading $dir$name"
+            curl -fL --retry 3 -o "$out" "$dir$name"
+          }
+          fetch "$base/devkitARM/r53%20%282019-06%29/" 'devkitARM-r53-[0-9]+-linux\.pkg\.tar\.xz' arm.pkg.tar.xz
+          fetch "$base/devkitPPC/r35/" 'devkitPPC-r35-[0-9]+-linux\.pkg\.tar\.xz' ppc.pkg.tar.xz
+          fetch "$base/libogc/libogc_1.8.23%20%282019-10-02%29/" 'libogc-1\.8\.23-[0-9]+-any\.pkg\.tar\.xz' libogc.pkg.tar.xz
           ls -lh *.pkg.tar.xz
 
       - name: Install historical toolchains
