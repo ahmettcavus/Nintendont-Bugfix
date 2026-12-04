@@ -1,0 +1,79 @@
+name: Build Nintendont F710 D-mode
+
+# Builds standard Nintendont (FIX94) for the Logitech F710 in D mode (046D:C219)
+# with one change: RumbleType=1 is honored when Polltype=0, so the controller
+# can be polled (no stuck sticks) and still rumble.
+# controller.ini on the SD card needs:  Polltype=0  and  RumbleType=1
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    container:
+      image: devkitpro/devkitppc:latest
+
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITPPC: /opt/devkitpro/devkitPPC
+      DEVKITARM: /opt/devkitpro/devkitARM
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Let Polltype=0 pads use RumbleType=1 rumble
+        run: |
+          set -eu
+          f=kernel/HID.c
+          perl -0pi -e 's{if\(Polltype\)\s*\{\s*if\(RumbleType\)\s*HIDRumble = HIDIRQRumble;\s*else\s*HIDRumble = HIDCTRLRumble;\s*\}\s*else\s*HIDRumble = HIDPS3Rumble;}{if(RumbleType)\r\n\t\t\t\t\t\tHIDRumble = HIDIRQRumble;\r\n\t\t\t\t\telse if(Polltype)\r\n\t\t\t\t\t\tHIDRumble = HIDCTRLRumble;\r\n\t\t\t\t\telse\r\n\t\t\t\t\t\tHIDRumble = HIDPS3Rumble;}' $f
+          # Fail the build if the change did not apply
+          grep -q 'else if(Polltype)' $f
+          echo "Rumble change applied"
+
+      - name: Preserve devkitPPC rule files
+        run: |
+          set -eu
+          mkdir -p /tmp/nintendont-rules
+          find "$DEVKITPPC" -maxdepth 1 -type f -exec cp -v {} /tmp/nintendont-rules/ \;
+
+      - name: Download historical toolchains
+        run: |
+          set -eu
+          mkdir -p /tmp/nintendont-tools
+          cd /tmp/nintendont-tools
+          curl -fL --retry 3 -o arm.pkg.tar.xz \
+            'https://wii.leseratte10.de/devkitPro/devkitARM/r53%20%282019-06%29/devkitARM-r53-1-linux.pkg.tar.xz'
+          curl -fL --retry 3 -o ppc.pkg.tar.xz \
+            'https://wii.leseratte10.de/devkitPro/devkitPPC/r35/devkitPPC-r35-1-linux.pkg.tar.xz'
+          curl -fL --retry 3 -o libogc.pkg.tar.xz \
+            'https://wii.leseratte10.de/devkitPro/libogc/libogc_1.8.23%20%282019-10-02%29/libogc-1.8.23-1-any.pkg.tar.xz'
+          ls -lh *.pkg.tar.xz
+
+      - name: Install historical toolchains
+        run: |
+          set -eu
+          cd /tmp/nintendont-tools
+          rm -rf "$DEVKITARM" "$DEVKITPPC" "$DEVKITPRO/libogc"
+          tar -xJf arm.pkg.tar.xz -C /
+          tar -xJf ppc.pkg.tar.xz -C /
+          tar -xJf libogc.pkg.tar.xz -C /
+          cp -v /tmp/nintendont-rules/* "$DEVKITPPC/"
+          "$DEVKITARM/bin/arm-none-eabi-gcc" --version
+          "$DEVKITPPC/bin/powerpc-eabi-gcc" --version
+
+      - name: Compile Nintendont
+        run: |
+          set -eu
+          export PATH="$DEVKITPPC/bin:$DEVKITARM/bin:$PATH"
+          make -j1
+          cp loader/loader.dol loader/boot.dol
+
+      - name: Upload boot.dol
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nintendont-F710-Dmode-boot-dol
+          path: loader/boot.dol
+          if-no-files-found: error
