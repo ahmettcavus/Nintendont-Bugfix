@@ -47,13 +47,26 @@ jobs:
           # Read each archive folder's listing and download the newest matching package,
           # so a renamed revision (e.g. r35-1 vs r35-2) doesn't break the build.
           base='https://wii.leseratte10.de/devkitPro'
+          ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+          # Fallback: the same .pkg.tar.xz files uploaded to a release tagged "toolchains" in this repo
+          release_urls=$(curl -fsSL "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/toolchains" 2>/dev/null \
+            | grep -oE '"browser_download_url": *"[^"]+"' | sed 's/.*"\(http[^"]*\)"/\1/' || true)
           fetch() {
             dir="$1"; pattern="$2"; out="$3"
             echo "Listing $dir"
-            name=$(curl -fsSL "$dir" | grep -oE "$pattern" | sort -uV | tail -1 || true)
-            if [ -z "$name" ]; then echo "::error::No file matching $pattern in $dir"; exit 1; fi
-            echo "Downloading $dir$name"
-            curl -fL --retry 3 -o "$out" "$dir$name"
+            name=$(curl -fsSL -A "$ua" -e "$dir" "$dir" | grep -oE "$pattern" | sort -uV | tail -1 || true)
+            if [ -n "$name" ] && curl -fL --retry 3 -A "$ua" -e "$dir" -o "$out" "$dir$name"; then
+              echo "Downloaded $name from the archive site"
+              return 0
+            fi
+            echo "Archive site failed for $pattern, trying this repo's 'toolchains' release"
+            url=$(printf '%s\n' "$release_urls" | grep -E "/$pattern\$" | sort -V | tail -1 || true)
+            if [ -z "$url" ]; then
+              echo "::error::No file matching $pattern on the archive site or in the 'toolchains' release"
+              exit 1
+            fi
+            curl -fL --retry 3 -o "$out" "$url"
+            echo "Downloaded $url"
           }
           fetch "$base/devkitARM/r53%20%282019-06%29/" 'devkitARM-r53-[0-9]+-linux\.pkg\.tar\.xz' arm.pkg.tar.xz
           fetch "$base/devkitPPC/r35/" 'devkitPPC-r35-[0-9]+-linux\.pkg\.tar\.xz' ppc.pkg.tar.xz
