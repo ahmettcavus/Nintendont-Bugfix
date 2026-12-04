@@ -66,7 +66,7 @@ const u32 DiscFormatColors[8] =
 	0x00551AFF,	// Extracted FST
 	0x001A55FF,	// CISO
 	0x551A55FF,	// Multi-Game
-	GRAY,		// undefined
+	0x55551AFF,	// Oversized (dark yellow)
 	GRAY,		// undefined
 	GRAY,		// undefined
 };
@@ -192,6 +192,11 @@ static bool IsDiscImageValid(const char *filename, int discNumber, gameinfo *gi)
 		{
 			// Full 1:1 GameCube image.
 			gi->Flags = GIFLAG_FORMAT_FULL;
+		}
+		else if (in.obj.objsize > 1459978240)
+		{
+			// Oversized GameCube image.
+			gi->Flags = GIFLAG_FORMAT_OVER;
 		}
 		else
 		{
@@ -735,6 +740,7 @@ static bool UpdateGameSelectMenu(MenuCtx *ctx)
 		PrintFormat(DEFAULT_SIZE, DiscFormatColors[2], MENU_POS_X+(21*10), MENU_POS_Y + 20*3, "FST");
 		PrintFormat(DEFAULT_SIZE, DiscFormatColors[3], MENU_POS_X+(25*10), MENU_POS_Y + 20*3, "CISO");
 		PrintFormat(DEFAULT_SIZE, DiscFormatColors[4], MENU_POS_X+(30*10), MENU_POS_Y + 20*3, "Multi");
+		PrintFormat(DEFAULT_SIZE, DiscFormatColors[5], MENU_POS_X+(36*10), MENU_POS_Y + 20*3, "Over");
 
 		// Starting position.
 		int gamelist_y = MENU_POS_Y + 20*5 + 10;
@@ -1091,6 +1097,20 @@ static const char *const *GetSettingsDescription(const MenuCtx *ctx)
 				return desc_skip_netprof;
 			}
 
+			case 9: {
+				static const char *desc_hybrid_exi[] = {
+					"If virtual memory card is",
+					"enabled, this option enables",
+					"slot 2 (Slot B) for hardware",
+					"peripherals such as the",
+					"microphone. Does nothing",
+					"on Wii U.",
+					"(Experimental)",
+					NULL
+				};
+				return desc_hybrid_exi;
+			}
+
 			default:
 				break;
 		}
@@ -1147,7 +1167,7 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 
 		// Check for wraparound.
 		if ((ctx->settings.settingPart == 0 && ctx->settings.posX >= NIN_SETTINGS_LAST) ||
-		    (ctx->settings.settingPart == 1 && ctx->settings.posX >= 8))
+		    (ctx->settings.settingPart == 1 && ctx->settings.posX >= 10))
 		{
 			ctx->settings.posX = 0;
 			ctx->settings.settingPart ^= 1;
@@ -1174,7 +1194,7 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 			if (ctx->settings.settingPart == 0) {
 				ctx->settings.posX = NIN_SETTINGS_LAST - 1;
 			} else {
-				ctx->settings.posX = 7;
+				ctx->settings.posX = 9;
 			}
 		}
 
@@ -1421,6 +1441,22 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 					ctx->redraw = true;
 					break;
 
+				case 8:
+					// Wii U Gamepad Slot
+					ctx->saveSettings = true;
+					ncfg->WiiUGamepadSlot++;
+					if (ncfg->WiiUGamepadSlot > NIN_CFG_MAXPAD) {
+						ncfg->WiiUGamepadSlot = 0;
+					}
+					ctx->redraw = true;
+					break;
+
+				case 9:
+					ctx->saveSettings = true;
+					ncfg->Config ^= NIN_CFG_HYBRID_EXI;
+					ctx->redraw = true;
+					break;
+
 				default:
 					break;
 			}
@@ -1602,6 +1638,24 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 			    "%-18s:%-4s", "Network Profile", netProfile);
 		ListLoopIndex++;
 
+	
+		// Controller slot for the Wii U gamepad.
+		if (ncfg->WiiUGamepadSlot < NIN_CFG_MAXPAD) {
+			PrintFormat(MENU_SIZE, (IsWiiU() ? BLACK : DARK_GRAY), MENU_POS_X+320, SettingY(ListLoopIndex),
+					"%-18s:%d", "WiiU Gamepad Slot", (ncfg->WiiUGamepadSlot + 1));
+		} else {
+			PrintFormat(MENU_SIZE, (IsWiiU() ? BLACK : DARK_GRAY), MENU_POS_X+320, SettingY(ListLoopIndex),
+			"%-18s:%-4s", "WiiU Gamepad Slot", "None");	
+		}
+		ListLoopIndex++;
+
+		PrintFormat(MENU_SIZE,
+				(IsWiiU() || !(ncfg->Config & NIN_CFG_MEMCARDEMU)) ? DARK_GRAY : BLACK,
+				MENU_POS_X + 320, SettingY(ListLoopIndex),
+				"%-18s:%-4s", "hybrid EXI",
+				(ncfg->Config & NIN_CFG_HYBRID_EXI) ? "On" : "Off");
+		ListLoopIndex++;
+
 		// Draw the cursor.
 		u32 cursor_color = BLACK;
 		if (ctx->settings.settingPart == 0) {
@@ -1616,6 +1670,8 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 		} else {
 			if((IsWiiU() || !(ncfg->Config & (NIN_CFG_BBA_EMU))) && ctx->settings.posX == 7)
 				cursor_color = DARK_GRAY;
+			if((IsWiiU() || !(ncfg->Config & NIN_CFG_MEMCARDEMU)) && ctx->settings.posX == 9)
+				cursor_color = DARK_GRAY;
 			PrintFormat(MENU_SIZE, cursor_color, MENU_POS_X + 300, SettingY(ctx->settings.posX), ARROW_RIGHT);
 		}
 
@@ -1625,7 +1681,7 @@ static bool UpdateSettingsMenu(MenuCtx *ctx)
 		const char *const *desc = GetSettingsDescription(ctx);
 		if (desc != NULL)
 		{
-			int line_num = 9;
+			int line_num = 10;
 			do {
 				if (**desc != 0)
 				{

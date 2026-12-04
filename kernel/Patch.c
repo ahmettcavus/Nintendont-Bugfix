@@ -107,6 +107,7 @@ extern u32 drcAddress;
 extern u32 drcAddressAligned;
 u32 IsN64Emu = 0;
 u32 isKirby = 0;
+u32 isdisneyskt = 0;
 
 // SHA-1 hashes of known DSP modules.
 static const unsigned char DSPHashes[][20] =
@@ -471,6 +472,7 @@ static void Patch31A0( void )
 		u32 CurBuf = read32(0x319C);
 		//create jump for it
 		PatchB(PatchOffset, 0x319C);
+		sync_after_write((void *)0x319C, 4);
 		if ((CurBuf & 0xFC000002) == 0x40000000)
 		{
 			u32 Orig = CurBuf;
@@ -518,9 +520,152 @@ static void Patch31A0( void )
 
 u32 PatchCopy(const u8 *PatchPtr, const u32 PatchSize)
 {
+	if (EXIHybridEnabled() && POffset < 0x1800 + PatchSize)
+	{
+		dbgprintf("EXI: Hybrid patch area exhausted.\r\n");
+		Shutdown();
+	}
 	POffset -= PatchSize;
 	memcpy( (void*)POffset, PatchPtr, PatchSize );
+	if (EXIHybridEnabled() &&
+		(PatchPtr == FakeInterrupt || PatchPtr == FakeInterrupt_DBG || PatchPtr == FakeInterrupt_Datel))
+	{
+		u32 off;
+		for (off = 0; off < PatchSize; off += 4)
+		{
+			u32 op = read32(POffset + off);
+			if ((op & 0xFFFF) == 0x06F6 && (op >> 26) == 20)
+			{
+				// Preserve a simultaneous physical EXI interrupt when injecting a virtual one.
+				u32 reg = (op >> 16) & 31;
+				write32(POffset + off, 0x7C000378 | (reg << 21) | (reg << 16));
+			}
+		}
+	}
 	return POffset;
+}
+
+static u32 HybridEXIPatchSize(const FuncPattern *pattern)
+{
+	if (!EXIHybridEnabled())
+		return 0;
+
+	switch (pattern->Group)
+	{
+		case FGROUP_EXIImm:
+		case FGROUP_EXISync:
+		case FGROUP___EXIProbe:
+		case FGROUP_EXISelect:
+		case FGROUP_EXIDeselect:
+		case FGROUP_EXILock:
+			return pattern->PatchLength;
+		case FGROUP_EXIDMA:
+			return EXIDMA_size;
+		case FGROUP_EXIUnlock:
+			return EXILock_size;
+		default:
+			return 0;
+	}
+}
+
+static void PatchHybridEXI(u32 address, const u8 *original, u32 length, u32 emulatedSize)
+{
+	const u32 dispatch[] = {
+		0x2C030001, // cmpwi r3,1
+		0x4082000C, // bne emulated
+		0,          // displaced native instruction
+		0,          // b native+4
+		0           // emulated: b emulated copy
+	};
+	u32 first = *(const u32*)original;
+	// Only one displaced instruction is executed; the rest of the native function stays in place.
+	if ((first >> 26) == 16 || (first >> 26) == 18 || (first >> 26) == 19)
+	{
+		dbgprintf("EXI: Unsupported hybrid entry at %08X: %08X\r\n", address, first);
+		Shutdown();
+	}
+	// Channel 1 (Slot B) runs the native SDK routine; channels 0 and 2 stay emulated.
+	u32 emulated = PatchCopy((const u8*)address, emulatedSize);
+	memcpy((void*)address, original, length);
+	u32 wrapper = PatchCopy((const u8*)dispatch, sizeof(dispatch));
+	write32(wrapper + 8, first);
+	PatchB(address + 4, wrapper + 12);
+	PatchB(emulated, wrapper + 16);
+	PatchB(wrapper, address);
+	dbgprintf("EXI: Hybrid Slot B routine at %08X (emulated copy %08X).\r\n", address, emulated);
+}
+
+static void PatchHybridEXIMask(u32 address)
+{
+	const u32 stub[] = {
+		0x64840071, // oris r4,r4,0x0071: EXI 0 EXI/TC/EXT and EXI 2 EXI
+		0x60848000, // ori r4,r4,0x8000: EXI 2 TC
+		0, 0
+	};
+	u32 first = read32(address);
+	if ((first >> 26) == 16 || (first >> 26) == 18 || (first >> 26) == 19)
+	{
+		dbgprintf("EXI: Hybrid interrupt mask hook skipped at %08X: %08X\r\n", address, first);
+		return;
+	}
+	// EXI 0 and 2 are emulated, so their hardware interrupt masks always stay closed.
+	u32 hook = PatchCopy((const u8*)stub, sizeof(stub));
+	write32(hook + 8, first);
+	PatchB(address + 4, hook + 12);
+	PatchB(hook, address);
+	dbgprintf("EXI: Hybrid EXI 0/2 hardware interrupts masked at %08X.\r\n", address);
+}
+
+static void PatchHybridEXIDispatch(u32 address, bool debug)
+{
+	u32 slotA = address + (debug ? 0x138 : 0x114);
+	u32 originalBase = read32(slotA);
+	u32 originalLoad = read32(slotA + 4);
+	if ((originalBase != 0x3C60CC00 && originalBase != 0x3C60CD80) ||
+		originalLoad != (debug ? 0x83C36800 : 0x80836800))
+	{
+		dbgprintf("EXI: Hybrid IRQ dispatcher mismatch %08X: %08X %08X.\r\n",
+			slotA, originalBase, originalLoad);
+		Shutdown();
+	}
+	if (!debug)
+	{
+		u32 slotB = address + 0x14C;
+		u32 baseB = read32(slotB);
+		if ((baseB != 0x3C60CC00 && baseB != 0x3C60CD80) ||
+			read32(slotB + 4) != 0x38636800 || read32(slotB + 8) != 0x80830014)
+		{
+			dbgprintf("EXI: Hybrid Slot B IRQ dispatcher mismatch at %08X.\r\n", slotB);
+			Shutdown();
+		}
+		write32(slotB, 0x3C60CD80);
+		// EXI 2 is emulated; never dispatch its hardware status.
+		u32 channel2 = address + 0x188;
+		u32 base2 = read32(channel2);
+		if ((base2 == 0x3C60CC00 || base2 == 0x3C60CD80) &&
+			read32(channel2 + 4) == 0x38636800 && read32(channel2 + 8) == 0x80830028)
+			write32(channel2 + 8, 0x38800000); // li r4,0
+		else
+			dbgprintf("EXI: Hybrid EXI 2 IRQ dispatcher mismatch at %08X.\r\n", channel2);
+	}
+	if (debug)
+	{
+		PatchBL(PatchCopy(HybridEXIGate_DBG, HybridEXIGate_DBG_size), slotA);
+		write32(slotA + 4, 0x60000000);
+	}
+	else if ((read32(slotA + 8) & 0xFFFF0000) == 0x54830000 && read32(slotA + 12) == 0x28030000)
+	{
+		// The gate changes cr0; the next instructions recompute it.
+		PatchBL(PatchCopy(HybridEXIGate, HybridEXIGate_size), slotA);
+		write32(slotA + 4, 0x60000000);
+	}
+	else
+	{
+		dbgprintf("EXI: Hybrid Slot A IRQ gate skipped at %08X.\r\n", slotA);
+		write32(slotA, 0x3C60C000);
+		write32(slotA + 4, 0x80830010);
+	}
+	dbgprintf("EXI: Hybrid IRQ dispatcher verified at %08X (debug=%u).\r\n", address, debug);
 }
 
 void PatchJmpToMEM2( u32 dst, u32 src )
@@ -607,7 +752,7 @@ void PatchFuncInterface( char *dst, u32 Length )
 			u32 src = (op >> 16) & 0x1F;
 			if( src == LISReg )
 			{
-				if( DisableEXIPatch )
+				if( DisableEXIPatch || EXIHybridEnabled() )
 				{
 					write32((u32)LISOff, LISOp | 0x0000CD80);	// Patch to: lis rX, 0xCD80
 					//dbgprintf("EXI:[%08X] %08X: lis r%u, 0xCD80\r\n", (u32)LISOff, read32( (u32)LISOff), LISReg );
@@ -679,7 +824,7 @@ void PatchFuncInterface( char *dst, u32 Length )
 			u32 src = (op >> 16) & 0x1F;
 			if (src == LISReg)
 			{
-				if ( DisableEXIPatch )
+				if ( DisableEXIPatch || EXIHybridEnabled() )
 				{
 					write32((u32)LISOff, LISOp | 0x0000CD80);	// Patch to: lis rX, 0xCD80
 					//dbgprintf("EXI:[%08X] %08X: lis r%u, 0xCD80\r\n", (u32)LISOff, read32((u32)LISOff), LISReg);
@@ -741,7 +886,7 @@ void PatchFuncInterface( char *dst, u32 Length )
 				}
 				else if((val & 0xFF00) == 0x6800) // case with 0x68XY(rZ) (exi)
 				{
-					if( DisableEXIPatch )
+					if( DisableEXIPatch || EXIHybridEnabled() )
 					{
 						write32((u32)LISOff, LISOp | 0x0000CD80);	// Patch to: lis rX, 0xCD80
 						//dbgprintf("EXI:[%08X] %08X: lis r%u, 0xCD80\r\n", (u32)LISOff, read32( (u32)LISOff), LISReg );
@@ -1025,13 +1170,18 @@ static bool GameNeedsHook()
 static inline bool PADSwitchRequired()
 {
 	return( (TITLE_ID) == 0x47434F ||	// Call of Duty
-			(TITLE_ID) == 0x475449 ||	// Tiger Woods PGA Tour 2003
+                        (TITLE_ID) == 0x475449 ||	// Tiger Woods PGA Tour 2003
 			(TITLE_ID) == 0x475734 );	// Tiger Woods PGA Tour 2004
+			
 }
 
 static inline bool PADForceConnected()
 {
-	return( (TITLE_ID) == 0x474C5A ); // 007 From Russia With Love
+	return( (TITLE_ID) == 0x474C5A || // 007 From Russia With Love
+                        (TITLE_ID) == 0x474153 ||	// sonic dx jap
+                        (TITLE_ID) == 0x475853 ||	// sonic dx usa and pal
+                        (TITLE_ID) == 0x475735 ||	// Need For Speed Carbon
+			(TITLE_ID) == 0x474f57 );	// Nedd For Speed Most Wanted
 }
 
 static inline bool GameRelTimerPatches()
@@ -1438,7 +1588,7 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 			PatchBL(PatchCopy(SonicRidersCopy, SonicRidersCopy_size), SONICRIDERS_HOOK_PAL);
 			dbgprintf("Patch:Patched Sonic Riders _Main.rel PAL\r\n");
 		} /* Agressive Timer Patches for Nintendo Puzzle Collection */
-		else if( (GAME_ID) == 0x47505A4A && useipl == 0 )
+		else if( (TITLE_ID) == 0x47505A && useipl == 0 )
 		{
 			u32 t;
 			for(t = 0; t < Length; t+=4) //make sure its patched at all times
@@ -1486,6 +1636,8 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 	}
 	/* requires lots of additional timer patches for BBA */
 	isKirby = (TITLE_ID == 0x474B59);
+        if(TITLE_ID == 0x474458)
+       isdisneyskt = 0x474458;
 
 	sync_before_read(Buffer, Length);
 
@@ -1530,6 +1682,31 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 				memset32( (void*)0x5630, 0x60000000, 0x10 );
 			else								// EUR/USA
 				memset32( (void*)0x5634, 0x60000000, 0x10 );
+		}
+		else if( TITLE_ID == 0x475053 )
+		{
+			// HACK: PSO 0x80001800 move to 0x931C1800
+			if(read32(0x590F4) == 0x3C601000 && read32(0x590FC) == 0x3B830300)
+			{
+				dbgprintf("Patch:[PSO Ep.III NTSC-U 0x931C] applied\r\n");
+				u32 shifted_lowmem = 0x931C1800 >> 3;
+				write32(0x590F4, 0x3C600000 | (shifted_lowmem>>16));
+				write32(0x590FC, 0x607C0000 | (shifted_lowmem&0xFFFF));
+			}
+			else if(read32(0x5925C) == 0x3C601000 && read32(0x59264) == 0x3B830300)
+			{
+				dbgprintf("Patch:[PSO Ep.III PAL 0x931C] applied\r\n");
+				u32 shifted_lowmem = 0x931C1800 >> 3;
+				write32(0x5925C, 0x3C600000 | (shifted_lowmem>>16));
+				write32(0x59264, 0x607C0000 | (shifted_lowmem&0xFFFF));
+			}
+			else if(read32(0x591A0) == 0x3C601000 && read32(0x591A8) == 0x3B830300)
+			{
+				dbgprintf("Patch:[PSO Ep.III NTSC-J 0x931C] applied\r\n");
+				u32 shifted_lowmem = 0x931C1800 >> 3;
+				write32(0x591A0, 0x3C600000 | (shifted_lowmem>>16));
+				write32(0x591A8, 0x607C0000 | (shifted_lowmem&0xFFFF));
+			}
 		}
 		else if(DOLMaxOff == 0x141FE0 && read32(0xF278C) == 0x2F6D616A) //Majoras Mask NTSC-U
 		{
@@ -1665,7 +1842,7 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 	{
 		if(TITLE_ID == 0x474D34 || TITLE_ID == 0x474B59 || TITLE_ID == 0x475445)
 			bbaEmuWanted = 1;
-		else if(GAME_ID == 0x4748454A || isPSO)
+		else if(TITLE_ID == 0x474845 || isPSO)
 			bbaEmuWanted = 2;
 	}
 	else
@@ -1763,6 +1940,8 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 						printpatchfound("SetInterruptMask", "DBG", (u32)Buffer + i - 0x30);
 
 					write32( (u32)Buffer + i + 12, (read32( (u32)Buffer + i + 12 ) & 0xFFFF0000) | 0x4004 );
+					if (EXIHybridEnabled())
+						PatchHybridEXIMask((u32)Buffer + GotoFuncStart(i, (u32)Buffer));
 
 					PatchCount |= FPATCH_SetInterruptMask;
 					i = GotoFuncEnd(i, (u32)Buffer);
@@ -1798,19 +1977,24 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 					PatchBL( PatchCopy(FakeInterrupt, FakeInterrupt_size), (u32)Buffer + i + 4 );
 					if(DisableEXIPatch == 0)
 					{
-						// EXI Device 0 Control Register
-						write32A( (u32)Buffer+i+0x114, 0x3C60C000, 0x3C60CC00, 1 );
-						write32A( (u32)Buffer+i+0x118, 0x80830010, 0x80836800, 1 );
-						// EXI Device 1 Control Register
-						write32A( (u32)Buffer+i+0x14C, 0x3C60C000, 0x3C60CC00, 1 );
-						write32A( (u32)Buffer+i+0x150, 0x38630014, 0x38636800, 1 );
-						write32A( (u32)Buffer+i+0x154, 0x80830000, 0x80830014, 1 );
-						if(TRIGame)
+						if (EXIHybridEnabled())
+							PatchHybridEXIDispatch((u32)Buffer + i, false);
+						else
 						{
-							// EXI Device 2 Control Register (Trifroce)
-							write32A( (u32)Buffer+i+0x188, 0x3C60C000, 0x3C60CC00, 1 );
-							write32A( (u32)Buffer+i+0x18C, 0x38630018, 0x38636800, 1 );
-							write32A( (u32)Buffer+i+0x190, 0x80830000, 0x80830028, 1 );
+							// EXI Device 0 Control Register
+							write32A( (u32)Buffer+i+0x114, 0x3C60C000, 0x3C60CC00, 1 );
+							write32A( (u32)Buffer+i+0x118, 0x80830010, 0x80836800, 1 );
+							// EXI Device 1 Control Register
+							write32A( (u32)Buffer+i+0x14C, 0x3C60C000, 0x3C60CC00, 1 );
+							write32A( (u32)Buffer+i+0x150, 0x38630014, 0x38636800, 1 );
+							write32A( (u32)Buffer+i+0x154, 0x80830000, 0x80830014, 1 );
+							if(TRIGame)
+							{
+								// EXI Device 2 Control Register (Trifroce)
+								write32A( (u32)Buffer+i+0x188, 0x3C60C000, 0x3C60CC00, 1 );
+								write32A( (u32)Buffer+i+0x18C, 0x38630018, 0x38636800, 1 );
+								write32A( (u32)Buffer+i+0x190, 0x80830000, 0x80830028, 1 );
+							}
 						}
 					}
 					if (!Datel) // Multiples in Datel discs
@@ -1824,9 +2008,14 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 					PatchBL( PatchCopy(FakeInterrupt_DBG, FakeInterrupt_DBG_size), (u32)Buffer + i + 4 );
 					if(DisableEXIPatch == 0)
 					{
-						// EXI Device 0 Control Register
-						write32A( (u32)Buffer+i+0x138, 0x3C60C000, 0x3C60CC00, 1 );
-						write32A( (u32)Buffer+i+0x13C, 0x83C30010, 0x83C36800, 1 );
+						if (EXIHybridEnabled())
+							PatchHybridEXIDispatch((u32)Buffer + i, true);
+						else
+						{
+							// EXI Device 0 Control Register
+							write32A( (u32)Buffer+i+0x138, 0x3C60C000, 0x3C60CC00, 1 );
+							write32A( (u32)Buffer+i+0x13C, 0x83C30010, 0x83C36800, 1 );
+						}
 					}
 					PatchCount |= FPATCH_OSDispatchIntr;
 					i = GotoFuncEnd(i, (u32)Buffer);
@@ -2344,7 +2533,12 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 		}
 		i+=4;
 
+		// Account for padding between funcs
+		while (read32((u32)Buffer + i) == 0)
+            i += 4;
+
 		MPattern( (u8*)(Buffer+i), maxPatternSize, &curFunc );
+
 		/* only deal with functions with potentially correct function sizes */
 		if(curFunc.Length < minPatternSize || curFunc.Length > maxPatternSize)
 			continue;
@@ -2366,6 +2560,18 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 					u32 FOffset = (u32)Buffer + i;
 
 					CurPatterns[j].Found = FOffset;
+					u32 hybridSize = HybridEXIPatchSize(&CurPatterns[j]);
+					u8 *nativeEXI = NULL;
+					if (hybridSize)
+					{
+						nativeEXI = malloc(CurPatterns[j].Length);
+						if (nativeEXI == NULL)
+						{
+							dbgprintf("EXI: Cannot preserve native Slot B function.\r\n");
+							Shutdown();
+						}
+						memcpy(nativeEXI, (void*)FOffset, CurPatterns[j].Length);
+					}
 					//dbgprintf("Patch:[%s] found (0x%08X)\r\n", CurPatterns[j].Name, FOffset );
 
 					switch( CurPatterns[j].PatchLength )
@@ -2587,7 +2793,10 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 								CurPatterns[j].Found = 0; // False hit
 								break;
 							}
-							PatchBL( PatchCopy(TCIntrruptHandler, TCIntrruptHandler_size), (FOffset + PatchOffset) );
+							u32 handler = EXIHybridEnabled() ?
+								PatchCopy(TCIntrruptHandlerHybrid, TCIntrruptHandlerHybrid_size) :
+								PatchCopy(TCIntrruptHandler, TCIntrruptHandler_size);
+							PatchBL(handler, FOffset + PatchOffset);
 							printpatchfound(CurPatterns[j].Name, CurPatterns[j].Type, FOffset + PatchOffset);
 						} break;
 						case FCODE_EXIDMA:	// EXIDMA
@@ -3049,10 +3258,22 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 								printpatchfound(CurPatterns[j].Name, CurPatterns[j].Type, FOffset);
 							}
 						} break;
-						case FCODE___DSPHandler:
-						{
+						case FCODE___DSPHandler: {
 							if(useipl == 1) break;
-							if(read32(FOffset + 0xF8) == 0x2C000000)
+
+							// Small __DSPHandler found in Super Mario Sunshine
+                            if (read32(FOffset + 0x280) == 0x28000000) {
+								if(DSPHandlerNeeded)
+								{
+                                    PatchBL(PatchCopy(__DSPHandler, __DSPHandler_size), (FOffset + 0x280));
+									printpatchfound(CurPatterns[j].Name, CurPatterns[j].Type, FOffset);
+								}
+								else
+								{
+									dbgprintf("Patch:[__DSPHandler] skipped (0x%08X)\r\n", FOffset);
+								}
+                            }
+							else if(read32(FOffset + 0xF8) == 0x2C000000)
 							{
 								if(DSPHandlerNeeded)
 								{
@@ -3141,6 +3362,16 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 							}
 							else
 								CurPatterns[j].Found = 0;
+						} break;
+						case FCODE_KeyboardRead:
+						{
+							if(DisableSIPatch)
+								dbgprintf("Patch:[KeyboardRead] skipped (0x%08X)\r\n", FOffset);
+							else
+							{
+								memcpy((void*)FOffset, KeyboardRead, KeyboardRead_size);
+								printpatchfound(CurPatterns[j].Name, CurPatterns[j].Type, FOffset);
+							}
 						} break;
 						case FCODE_SOInit:
 						{
@@ -3627,6 +3858,12 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 							}
 						} break;
 					}
+					if (nativeEXI != NULL)
+					{
+						if (CurPatterns[j].Found)
+							PatchHybridEXI(FOffset, nativeEXI, CurPatterns[j].Length, hybridSize);
+						free(nativeEXI);
+					}
 					// If this is a patch group set all others of this group as found aswell
 					if( CurPatterns[j].Group && CurPatterns[j].Found )
 					{
@@ -3842,7 +4079,7 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 			write32(SO_HSP_LOC+0x18, SOShift << 16 | SOCurrentTotalFDs);
 			write32(SO_HSP_LOC+0x1C, 0); //needs to be inited
 			sync_after_write((void*)SO_HSP_LOC, 0x20);
-			if(GAME_ID == 0x4748454A)
+			if(TITLE_ID == 0x474845)
 			{
 				if(read32(0x6E88) == 0x4804E39D)
 				{
@@ -3858,7 +4095,7 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 				}
 			}
 		}
-		else if(GAME_ID == 0x4748454A && read32(0x5DD4) == 0x480AF13D)
+		else if(TITLE_ID == 0x474845 && read32(0x5DD4) == 0x480AF13D)
 		{
 			write32(0x5DCC, 0x3C600402);
 			write32(0x5DD0, 0x60630200);
@@ -4033,6 +4270,100 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 		else if(write32A(0x0015092C, 0x60000000, 0x4801D599, 0))
 		{
 			dbgprintf("Patch:Patched Batman Vengeance PAL\r\n");
+		}
+	}
+    else if( TITLE_ID == 0x474C52 || GAME_ID == 0x4757584A ) // Star Wars Rebel Strike
+	{
+		// SuSo: code to make the game patch tlut
+		u32 rebelCopy[0x11] = { 0x3D208141, 0x3C003800, 0x61297610, 0x81290000, 0x7F890000,
+								0x40BE0028, 0x38000007, 0x3D208004, 0x7C0903A6, 0x61291FA4,
+								0x80090000, 0x3D69013D, 0x39290004, 0x900B566C, 0x4200FFF0,
+								0x38610008, 0x4E800020 };
+		
+		if(write32A(0x833C, 0x48039B41, 0x38610008, 0))
+		{
+			memcpy((void*)0x41E60, GXInitTlutObj, GXInitTlutObj_size);
+			rebelCopy[2]  = 0x61297864; // vmem
+			rebelCopy[9]  = 0x61291E60; // patched tlut
+			rebelCopy[13] = 0x900B5A04; // store
+			memcpy((void*)0x41E7C, rebelCopy, sizeof(rebelCopy));
+			dbgprintf("Patch:Patched Star Wars Rebel Strike NTSC-U\r\n");
+		}
+		else if(write32A(0x83D0, 0x48039BF1, 0x38610008, 0))
+		{
+			memcpy((void*)0x41FA4, GXInitTlutObj, GXInitTlutObj_size);
+			
+			if(GAME_ID == 0x4757584A) {
+				//81417610
+				dbgprintf("Patch:Patched Star Wars Rebel Strike NTSC-J\r\n");
+			}
+			else if(GAME_ID != 0x474C5245) {
+				//814177B0
+				rebelCopy[2]  = 0x612977B0; // vmem
+				rebelCopy[13] = 0x900B580C; // store
+				dbgprintf("Patch:Patched Star Wars Rebel Strike PAL\r\n");
+			}
+			else
+				dbgprintf("Patch:Patched Star Wars Rebel Strike NTSC-U rev 1\r\n");
+			
+			memcpy((void*)0x41FC0, rebelCopy, sizeof(rebelCopy));
+		}
+	}
+	else if( TITLE_ID == 0x475058 )	// Pokemon Box
+	{
+		// SuSo: Change PTE address to A0000000
+		if(write32A(0x85E28, 0x3C60A000, 0x3C609000, 0))
+		{
+			write32(0x879D4, 0x3C6000A0);
+			write32(0x879D8, 0x3C80A000);
+			
+			write32(0x87A38, 0x3CDFA000);
+			write32(0x87AF4, 0x3CDFA080);
+			write32(0x87BB4, 0x3CDFA0D0);
+			write32(0x87C70, 0x3CDFA0F0);
+			
+			dbgprintf("Patch:Patched Pokemon Box NTSC-U\r\n");
+		}
+		else if(write32A(0x87148, 0x3C60A000, 0x3C609000, 0))
+		{
+			write32(0x88D24, 0x3C6000A0);
+			write32(0x88D28, 0x3C80A000);
+			
+			write32(0x88D88, 0x3CDFA000);
+			write32(0x88E44, 0x3CDFA080);
+			write32(0x88F04, 0x3CDFA0D0);
+			write32(0x88FC0, 0x3CDFA0F0);
+			
+			dbgprintf("Patch:Patched Pokemon Box PAL\r\n");
+		}
+		else if(write32A(0x8682C, 0x3C60A000, 0x3C609000, 0))
+		{
+			write32(0x88318, 0x3C6000A0);
+			write32(0x8831C, 0x3C80A000);
+			write32(0x8837C, 0x3CDFA000);
+			dbgprintf("Patch:Patched Pokemon Box NTSC-J\r\n");
+		}
+	}
+	else if( TITLE_ID == 0x47354E )	// Namco Museum 50th
+	{
+		// Audio pops when starting any game, skip AIStartDMA
+		if(write32A(0x9F06C, 0x60000000, 0x4BFA130D, 0))
+		{
+			// Enable after the game has run through some frames
+			write32(0x71AD4, 0x4BFF043C); // jump to new code
+			write32(0x61F10, 0x3D20800B); // writes to mem a frame counter
+			write32(0x61F14, 0x6129BE04);
+			write32(0x61F18, 0x81690000);
+			write32(0x61F1C, 0x380B0001);
+			write32(0x61F20, 0x90090000);
+			write32(0x61F24, 0x80090000);
+			write32(0x61F28, 0x2F800006); // condition 6 frames
+			write32(0x61F2C, 0x40BE0008); // loop until cond is met
+			write32(0x61F30, 0x4BFDE449); // call AIStartDMA
+			write32(0x61F34, 0x8001000C); // og instruction
+			write32(0x61F38, 0x4800FBA0); // ret
+			
+			dbgprintf("Patch:Patched Namco Museum 50th NTSC-U\r\n");
 		}
 	}
 	else if( TITLE_ID == 0x474336 )	// Pokemon Colosseum
@@ -4415,9 +4746,13 @@ void PatchGame()
 	DoPatches( (void*)DOLMinOff, FullLength, 0 );
 	// Some games need special timings
 	EXISetTimings(TITLE_ID, GAME_ID & 0xFF);
-	// Init Cache if its a new ISO
-	if(TRIGame != TRI_SB)
-		ISOSetupCache();
+        if(TRIGame != TRI_SB)
+        {
+	      if((TITLE_ID) != 0x474645)
+               {
+                 ISOSetupCache();
+                }
+        }
 	// Reset SI status
 	SIInit();
 	u32 SiInitSet = 0;
